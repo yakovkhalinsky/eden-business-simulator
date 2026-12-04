@@ -7,22 +7,29 @@ framework dependency, bought for three tools. The wire shape
 mirrors Aleph's MCP POST endpoint: JSON-RPC 2.0 bodies with
 ``initialize`` / ``ping`` / ``tools/list`` / ``tools/call``.
 
-E1 serves POST only. The GET stream is E2; a GET here answers
-405 and says so.
+E1 served the POST tools; E2 adds the GET stream on the same
+endpoint (see ``sidecar/stream.py``): a held-open SSE response,
+snapshot frame per subscribed business, then coalesced
+``notifications/eden/digest_changed`` invalidations from the
+storage tail. A GET that does not ask for ``text/event-stream``
+still answers 405.
 """
 
 from __future__ import annotations
 
 import hmac
 import json
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from eden_business_simulator.framework.verify import verify_run
 from eden_business_simulator.sidecar.digest import build_business_digest
 from eden_business_simulator.sidecar.registry import SidecarConfig
 from eden_business_simulator.sidecar.state import LastVerifyStore
+from eden_business_simulator.sidecar.stream import CHUNK_BYTES, StreamHub
 
 PROTOCOL_VERSION = "2025-03-26"
 MAX_BODY = 1 << 20  # 1 MiB, mirroring Aleph's MCP body cap spirit
@@ -68,6 +75,23 @@ class Sidecar:
     def __init__(self, config: SidecarConfig) -> None:
         self.config = config
         self.verify_store = LastVerifyStore(config.state_path)
+        self._hub: StreamHub | None = None
+        self._hub_lock = threading.Lock()
+
+    def get_hub(self) -> StreamHub:
+        """The stream hub, started lazily on first stream use."""
+        with self._hub_lock:
+            if self._hub is None:
+                self._hub = StreamHub(self)
+            hub = self._hub
+        hub.start()
+        return hub
+
+    def close(self) -> None:
+        with self._hub_lock:
+            hub, self._hub = self._hub, None
+        if hub is not None:
+            hub.stop()
 
     def _entry(self, business_id: Any):
         entry = self.config.businesses.get(str(business_id))
@@ -159,10 +183,114 @@ def make_handler(sidecar: Sidecar):
             return presented is not None and hmac.compare_digest(presented, token)
 
         def do_GET(self) -> None:
-            self._send_json(
-                405,
-                {"error": "eden-mcp serves POST in E1; the GET stream is E2"},
-            )
+            parsed = urlparse(self.path)
+            if parsed.path not in ("/mcp", "/"):
+                self._send_json(404, {"error": "not found"})
+                return
+            if not self._authorised():
+                self._send_json(401, {"error": "unauthorised"})
+                return
+            accept = self.headers.get("Accept") or ""
+            if "text/event-stream" not in accept:
+                self._send_json(
+                    405,
+                    {
+                        "error": "eden-mcp GET is the stream; open it "
+                        "with Accept: text/event-stream"
+                    },
+                )
+                return
+            query = parse_qs(parsed.query)
+            requested: list[str] = []
+            for raw in query.get("business_id", []):
+                requested.extend(
+                    part for part in raw.split(",") if part
+                )
+            known = sidecar.config.businesses
+            for business_id in requested:
+                if business_id not in known:
+                    self._send_json(
+                        404, {"error": f"unknown business: {business_id}"}
+                    )
+                    return
+            business_ids = list(dict.fromkeys(requested)) or list(known)
+            # Resume cursor: Last-Event-ID wins over `since`, as in
+            # Aleph. It is parsed (a non-integer is a client bug worth
+            # saying so about) but deliberately not replayed from:
+            # the snapshot queued by open_stream IS the resync.
+            cursor = self.headers.get("Last-Event-ID")
+            if cursor is None:
+                since = query.get("since", [None])[0]
+                cursor = since
+            if cursor is not None:
+                try:
+                    int(cursor)
+                except (TypeError, ValueError):
+                    self._send_json(
+                        400, {"error": f"invalid stream cursor: {cursor}"}
+                    )
+                    return
+            hub = sidecar.get_hub()
+            session = hub.open_stream(business_ids)
+            if session is None:
+                self._send_json(429, {"error": "too many open streams"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self._pump_stream(session)
+            finally:
+                hub.registry.deregister(session)
+                session.close("handler_done")
+
+        def _pump_stream(self, session) -> None:
+            """Write the session's frames until it closes/expires.
+
+            The only writer to this socket. Frames go out in
+            CHUNK_BYTES slices; the socket timeout is the drain
+            guard — a write that cannot complete within
+            drain_seconds marks the reader fallen behind and the
+            session closes (stream.py's backpressure rules).
+            """
+            config = sidecar.config
+            self.connection.settimeout(config.stream_drain_seconds)
+            try:
+                while not session.closed:
+                    if session.expired(config.stream_lifetime_seconds):
+                        session.close("lifetime_expired")
+                        break
+                    frame = session.head_frame()
+                    if frame is None:
+                        if not session.wait_for_frame(
+                            config.stream_keepalive_seconds
+                        ):
+                            # Idle for a whole keepalive window and
+                            # still nothing queued: a comment frame,
+                            # written directly (never queued).
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                        continue
+                    while frame.offset < len(frame.text):
+                        chunk = frame.text[
+                            frame.offset : frame.offset + CHUNK_BYTES
+                        ]
+                        self.wfile.write(chunk.encode("utf-8"))
+                        frame.offset += len(chunk)
+                    self.wfile.flush()
+                    session.finish_frame(frame)
+            except OSError:
+                # Drain timeout, broken pipe, reset by peer: the
+                # reader is gone or falling behind. Not an error.
+                session.close("write_failed")
+            finally:
+                try:
+                    self.connection.shutdown(1)
+                except OSError:
+                    pass
 
         def do_POST(self) -> None:
             if self.path.split("?")[0] not in ("/mcp", "/"):
@@ -225,12 +353,13 @@ def make_handler(sidecar: Sidecar):
 
 
 def serve(config: SidecarConfig) -> None:
-    server = ThreadingHTTPServer(
-        (config.host, config.port), make_handler(Sidecar(config))
-    )
+    sidecar = Sidecar(config)
+    server = ThreadingHTTPServer((config.host, config.port), make_handler(sidecar))
+    sidecar.get_hub()  # start the tail eagerly, not on first stream
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        sidecar.close()
         server.server_close()
