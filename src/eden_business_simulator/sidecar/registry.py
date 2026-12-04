@@ -51,6 +51,17 @@ class SidecarConfig:
     host: str = "127.0.0.1"
     port: int = 8430
     config_dir: Path = field(default_factory=Path.cwd)
+    # Stream settings (E2). Defaults mirror the constants in
+    # sidecar/stream.py (which cannot be imported here: it imports
+    # this module). A config file's "stream" object overrides them.
+    tail_interval_seconds: float = 0.25
+    coalesce_seconds: float = 1.0
+    stream_max_streams: int = 8
+    stream_lifetime_seconds: float = 3600.0
+    stream_keepalive_seconds: float = 15.0
+    stream_max_pending: int = 32
+    stream_max_buffer_bytes: int = 65536
+    stream_drain_seconds: float = 10.0
 
 
 def _resolve(base: Path, raw: str) -> Path:
@@ -88,6 +99,8 @@ def load_config(config_path: str | Path) -> SidecarConfig:
     if raw.get("stateFile"):
         state_path = _resolve(base, str(raw["stateFile"]))
 
+    stream_raw = raw.get("stream") or {}
+
     return SidecarConfig(
         businesses=businesses,
         token=token,
@@ -95,4 +108,12 @@ def load_config(config_path: str | Path) -> SidecarConfig:
         host=str(raw.get("host", "127.0.0.1")),
         port=int(raw.get("port", 8430)),
         config_dir=base,
+        tail_interval_seconds=float(stream_raw.get("tailIntervalSeconds", 0.25)),
+        coalesce_seconds=float(stream_raw.get("coalesceSeconds", 1.0)),
+        stream_max_streams=int(stream_raw.get("maxStreams", 8)),
+        stream_lifetime_seconds=float(stream_raw.get("lifetimeSeconds", 3600.0)),
+        stream_keepalive_seconds=float(stream_raw.get("keepaliveSeconds", 15.0)),
+        stream_max_pending=int(stream_raw.get("maxPending", 32)),
+        stream_max_buffer_bytes=int(stream_raw.get("maxBufferBytes", 65536)),
+        stream_drain_seconds=float(stream_raw.get("drainSeconds", 10.0)),
     )
